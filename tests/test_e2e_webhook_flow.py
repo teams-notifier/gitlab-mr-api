@@ -848,3 +848,119 @@ async def test_e2e_late_older_ready_event_never_reclaims_the_repost(
     assert len(reposts) == 1
 
     await db_lifecycle.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_e2e_skip_drafts_posts_only_once_ready(
+    db_connection, clean_database, mr_payload, mock_activity_api, test_database_url
+):
+    """With skip_drafts, a draft MR is never posted and gets its card once marked ready."""
+    from config import DefaultConfig
+    from db import DatabaseLifecycleHandler
+    from db import DBHelper
+    from gitlab_model import MergeRequestPayload
+    from webhook.merge_request import merge_request
+
+    config = DefaultConfig()
+    config.DATABASE_URL = test_database_url
+    db_lifecycle = DatabaseLifecycleHandler(config)
+    await db_lifecycle.connect()
+    dbh = DBHelper(db_lifecycle)
+
+    with (
+        patch("webhook.merge_request.database", db_lifecycle),
+        patch("webhook.merge_request.dbh", dbh),
+        patch("webhook.messaging.database", db_lifecycle),
+        patch("db.database", db_lifecycle),
+        patch("webhook.merge_request.render", return_value={"type": "AdaptiveCard"}),
+        patch("webhook.merge_request.periodic_cleanup"),
+    ):
+        conv_token = str(uuid.uuid4())
+
+        mr_payload["object_attributes"]["draft"] = True
+        await merge_request(
+            mr=MergeRequestPayload(**mr_payload),
+            conversation_tokens=[conv_token],
+            participant_ids_filter=[],
+            new_commits_revoke_approvals=False,
+            skip_drafts=True,
+        )
+        refs = await db_connection.fetch("SELECT message_id FROM gitlab_mr_api.merge_request_message_ref")
+        assert [r["message_id"] for r in refs] == [None]
+        assert mock_activity_api["requests"] == []
+
+        mr_payload["object_attributes"]["draft"] = False
+        mr_payload["object_attributes"]["action"] = "update"
+        mr_payload["object_attributes"]["updated_at"] = "2025-01-01T12:00:00Z"
+        mr_payload["changes"] = {"draft": {"previous": True, "current": False}}
+        await merge_request(
+            mr=MergeRequestPayload(**mr_payload),
+            conversation_tokens=[conv_token],
+            participant_ids_filter=[],
+            new_commits_revoke_approvals=False,
+            skip_drafts=True,
+        )
+
+    refs = await db_connection.fetch("SELECT message_id FROM gitlab_mr_api.merge_request_message_ref")
+    assert len(refs) == 1
+    assert refs[0]["message_id"] is not None
+    assert await db_connection.fetch("SELECT * FROM gitlab_mr_api.msg_to_delete") == []
+    assert [r["method"] for r in mock_activity_api["requests"]] == ["POST"]
+
+    await db_lifecycle.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_e2e_skip_drafts_redraft_patches_posted_card(
+    db_connection, clean_database, mr_payload, mock_activity_api, test_database_url
+):
+    """With skip_drafts, a posted card is collapsed (PATCH) when the MR goes back to draft, not deleted."""
+    from config import DefaultConfig
+    from db import DatabaseLifecycleHandler
+    from db import DBHelper
+    from gitlab_model import MergeRequestPayload
+    from webhook.merge_request import merge_request
+
+    config = DefaultConfig()
+    config.DATABASE_URL = test_database_url
+    db_lifecycle = DatabaseLifecycleHandler(config)
+    await db_lifecycle.connect()
+    dbh = DBHelper(db_lifecycle)
+
+    with (
+        patch("webhook.merge_request.database", db_lifecycle),
+        patch("webhook.merge_request.dbh", dbh),
+        patch("webhook.messaging.database", db_lifecycle),
+        patch("db.database", db_lifecycle),
+        patch("webhook.merge_request.render", return_value={"type": "AdaptiveCard"}),
+        patch("webhook.merge_request.periodic_cleanup"),
+    ):
+        conv_token = str(uuid.uuid4())
+
+        await merge_request(
+            mr=MergeRequestPayload(**mr_payload),
+            conversation_tokens=[conv_token],
+            participant_ids_filter=[],
+            new_commits_revoke_approvals=False,
+            skip_drafts=True,
+        )
+
+        mr_payload["object_attributes"]["draft"] = True
+        mr_payload["object_attributes"]["action"] = "update"
+        mr_payload["object_attributes"]["updated_at"] = "2025-01-01T12:00:00Z"
+        mr_payload["changes"] = {"draft": {"previous": False, "current": True}}
+        await merge_request(
+            mr=MergeRequestPayload(**mr_payload),
+            conversation_tokens=[conv_token],
+            participant_ids_filter=[],
+            new_commits_revoke_approvals=False,
+            skip_drafts=True,
+        )
+
+    refs = await db_connection.fetch("SELECT message_id FROM gitlab_mr_api.merge_request_message_ref")
+    assert len(refs) == 1
+    assert refs[0]["message_id"] is not None
+    assert await db_connection.fetch("SELECT * FROM gitlab_mr_api.msg_to_delete") == []
+    assert [r["method"] for r in mock_activity_api["requests"]] == ["POST", "PATCH"]
+
+    await db_lifecycle.disconnect()

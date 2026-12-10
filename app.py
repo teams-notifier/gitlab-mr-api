@@ -150,6 +150,8 @@ async def handle_webhook(
     x_gitlab_token: Annotated[str, Header()],
     filter_on_participant_ids: str | None = None,
     new_commits_revoke_approvals: bool = True,
+    skip_drafts: bool = False,
+    x_skip_drafts: Annotated[bool, Header()] = False,
 ):
     validate_gitlab_token(x_gitlab_token)
     conversation_tokens = list(
@@ -174,8 +176,9 @@ async def handle_webhook(
             await webhook.merge_request(
                 payload,
                 conversation_tokens,
-                participant_ids_filter,
-                new_commits_revoke_approvals,
+                participant_ids_filter=participant_ids_filter,
+                new_commits_revoke_approvals=new_commits_revoke_approvals,
+                skip_drafts=skip_drafts or x_skip_drafts,
             )
         if isinstance(payload, PipelinePayload):
             await webhook.pipeline(payload, conversation_tokens)
