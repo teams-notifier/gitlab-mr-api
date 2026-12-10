@@ -31,6 +31,7 @@ When a merge request event occurs in GitLab:
 - **UPDATE existing message** OR **CREATE new message** if missing
 - Processes each `conversation_token` independently
 - Applies `participant_ids_filter` criteria
+- With `skip_drafts=true` (query) or `X-Skip-Drafts: true` (header), a draft MR is never posted, even on `open`/`reopen`: its card is created on draft → ready
 - Message shows full MR details (expanded template)
 
 **Code Path**: `_merge_request_locked()` in `webhook/merge_request.py` (non-closing branch)
@@ -148,7 +149,7 @@ Time 2: MR #123 updated (assignee changed)
    - Checks `update_only` flag:
      ```python
      update_only = (
-         (action not in ("open", "reopen") and is_draft)
+         (is_draft and (skip_drafts or action not in ("open", "reopen")))
          or not participant_found
      )
      ```
@@ -170,7 +171,7 @@ The system will skip message creation if:
 
 | Condition                        | Why?                                  | Example                                                         |
 | -------------------------------- | ------------------------------------- | --------------------------------------------------------------- |
-| MR is in draft state             | Draft updates shouldn't spam channels | `update_only=True` if draft                                     |
+| MR is in draft state             | Draft updates shouldn't spam channels | `update_only=True` if draft, also on open/reopen with `skip_drafts` |
 | Participant filter doesn't match | User not relevant to this channel     | Webhook C filters for "managers" but MR has no manager assigned |
 | Action is merge/close            | Terminal states use batch update path | Would update ALL existing messages, not create new ones         |
 

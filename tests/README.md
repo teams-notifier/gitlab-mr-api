@@ -111,6 +111,13 @@ Participant-based message filtering:
 
 **Coverage:** `filter_on_participant_ids` query parameter logic
 
+#### test_skip_drafts.py (13 tests)
+`skip_drafts` query parameter and `X-Skip-Drafts` header:
+- Draft, WIP and reopened draft MRs are not posted
+- Draft MR is posted when the option is off
+- Ready MR is posted on open and update
+- Endpoint forwards query or header (either enables it); invalid header returns 422
+
 #### test_database_helpers.py (14 tests)
 Database helper function tests:
 - GitLab instance ID creation/retrieval

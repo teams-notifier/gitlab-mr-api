@@ -79,6 +79,7 @@ async def merge_request(
     conversation_tokens: list[str],
     participant_ids_filter: list[int],
     new_commits_revoke_approvals: bool,
+    skip_drafts: bool = False,
 ):
     payload_fingerprint = hashlib.sha256(mr.model_dump_json().encode("utf8")).hexdigest()
     payload_updated_at = datetime.datetime.fromisoformat(
@@ -111,6 +112,7 @@ async def merge_request(
             conversation_tokens,
             participant_ids_filter,
             new_commits_revoke_approvals,
+            skip_drafts,
         )
 
 
@@ -145,6 +147,7 @@ async def _merge_request_locked(
     conversation_tokens: list[str],
     participant_ids_filter: list[int],
     new_commits_revoke_approvals: bool,
+    skip_drafts: bool,
 ):
     # Early out-of-order check
     # Reopen bypasses OOO: recreates messages after close, or updates existing if close arrives late
@@ -282,11 +285,9 @@ async def _merge_request_locked(
         )
         need_cleanup_reschedule = True
 
+    is_draft = mr.object_attributes.draft or mr.object_attributes.work_in_progress
     should_be_collapsed: bool = (
-        mr.object_attributes.draft
-        or mr.object_attributes.work_in_progress
-        or mr.object_attributes.state in ("closed", "merged")
-        or now_has_unresolved_threads
+        is_draft or mr.object_attributes.state in ("closed", "merged") or now_has_unresolved_threads
     )
     card = render(mri, collapsed=should_be_collapsed, show_collapsible=should_be_collapsed)
     summary = make_mr_summary(mri)
@@ -355,8 +356,8 @@ async def _merge_request_locked(
                             summary=summary,
                             update_only=(
                                 (
-                                    mr.object_attributes.action not in ("open", "reopen")
-                                    and (mr.object_attributes.draft or mr.object_attributes.work_in_progress)
+                                    is_draft
+                                    and (skip_drafts or mr.object_attributes.action not in ("open", "reopen"))
                                 )
                                 or not participant_found
                             ),
