@@ -5,6 +5,7 @@ E2E tests for complete webhook flow with real database.
 Tests the full application flow: endpoint → handler → database → activity-API
 """
 
+import copy
 import uuid
 
 from typing import Any
@@ -889,6 +890,19 @@ async def test_e2e_skip_drafts_posts_only_once_ready(
         assert [r["message_id"] for r in refs] == [None]
         assert mock_activity_api["requests"] == []
 
+        # The first draft event stamps the new ref: an older ready-state update delivered late is out of order
+        late = copy.deepcopy(mr_payload)
+        late["object_attributes"].update(draft=False, action="update", updated_at="2024-12-31T23:00:00Z")
+        late["changes"] = {"title": {"previous": "a", "current": "b"}}
+        await merge_request(
+            mr=MergeRequestPayload(**late),
+            conversation_tokens=[conv_token],
+            participant_ids_filter=[],
+            new_commits_revoke_approvals=False,
+            skip_drafts=True,
+        )
+        assert mock_activity_api["requests"] == []
+
         mr_payload["object_attributes"]["draft"] = False
         mr_payload["object_attributes"]["action"] = "update"
         mr_payload["object_attributes"]["updated_at"] = "2025-01-01T12:00:00Z"
@@ -911,10 +925,153 @@ async def test_e2e_skip_drafts_posts_only_once_ready(
 
 
 @pytest.mark.asyncio
-async def test_e2e_skip_drafts_redraft_patches_posted_card(
+async def test_e2e_skip_drafts_redraft_deletes_posted_card(
     db_connection, clean_database, mr_payload, mock_activity_api, test_database_url
 ):
-    """With skip_drafts, a posted card is collapsed (PATCH) when the MR goes back to draft, not deleted."""
+    """With skip_drafts, going back to draft deletes the posted card; a late older event never
+    brings it back, the next ready event reposts it."""
+    from config import DefaultConfig
+    from db import DatabaseLifecycleHandler
+    from db import DBHelper
+    from gitlab_model import MergeRequestPayload
+    from webhook.merge_request import merge_request
+
+    config = DefaultConfig()
+    config.DATABASE_URL = test_database_url
+    db_lifecycle = DatabaseLifecycleHandler(config)
+    await db_lifecycle.connect()
+    dbh = DBHelper(db_lifecycle)
+
+    with (
+        patch("webhook.merge_request.database", db_lifecycle),
+        patch("webhook.merge_request.dbh", dbh),
+        patch("webhook.messaging.database", db_lifecycle),
+        patch("db.database", db_lifecycle),
+        patch("webhook.merge_request.render", return_value={"type": "AdaptiveCard"}),
+        patch("webhook.merge_request.periodic_cleanup") as mock_cleanup,
+    ):
+        conv_token = str(uuid.uuid4())
+
+        async def deliver(payload: dict[str, Any]) -> Any:
+            await merge_request(
+                mr=MergeRequestPayload(**payload),
+                conversation_tokens=[conv_token],
+                participant_ids_filter=[],
+                new_commits_revoke_approvals=False,
+                skip_drafts=True,
+            )
+            return await db_connection.fetchval(
+                "SELECT message_id FROM gitlab_mr_api.merge_request_message_ref"
+            )
+
+        posted_id = await deliver(mr_payload)
+        assert posted_id is not None
+
+        assert await deliver(_draft_toggle_payload(mr_payload, True, "2025-01-01T02:00:00Z")) is None
+        deleted = await db_connection.fetch(
+            "SELECT message_id, expire_at <= now() AS due FROM gitlab_mr_api.msg_to_delete"
+        )
+        assert [(r["message_id"], r["due"]) for r in deleted] == [(str(posted_id), True)]
+        mock_cleanup.reschedule.assert_called()
+
+        # A newer draft event, then a late ready-state update older than it: still not reposted
+        draft_edit = _draft_toggle_payload(mr_payload, True, "2025-01-01T04:00:00Z")
+        draft_edit["changes"] = {"title": {"previous": "a", "current": "b"}}
+        assert await deliver(draft_edit) is None
+        late = _draft_toggle_payload(mr_payload, False, "2025-01-01T03:00:00Z")
+        late["changes"] = {"title": {"previous": "b", "current": "c"}}
+        assert await deliver(late) is None
+        assert len(_message_posts(mock_activity_api["requests"])) == 1
+
+        reposted_id = await deliver(_ready_payload(mr_payload, "2025-01-01T05:00:00Z"))
+
+    assert reposted_id is not None and reposted_id != posted_id
+    assert len(_message_posts(mock_activity_api["requests"])) == 2
+    assert [r["method"] for r in mock_activity_api["requests"]] == ["POST", "POST"]
+    assert len(await db_connection.fetch("SELECT * FROM gitlab_mr_api.msg_to_delete")) == 1
+
+    await db_lifecycle.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "skip_first, redraft_methods",
+    [(True, ["PATCH"]), (False, ["PATCH", "PATCH"])],
+    ids=["skip-hook-first", "keep-hook-first"],
+)
+async def test_e2e_skip_drafts_redraft_keeps_other_conversations_card(
+    db_connection,
+    clean_database,
+    mr_payload,
+    mock_activity_api,
+    test_database_url,
+    skip_first,
+    redraft_methods,
+):
+    """Only the skip_drafts hook's conversations lose the card; another hook keeps it collapsed,
+    whichever delivery of the event comes first."""
+    from config import DefaultConfig
+    from db import DatabaseLifecycleHandler
+    from db import DBHelper
+    from gitlab_model import MergeRequestPayload
+    from webhook.merge_request import merge_request
+
+    config = DefaultConfig()
+    config.DATABASE_URL = test_database_url
+    db_lifecycle = DatabaseLifecycleHandler(config)
+    await db_lifecycle.connect()
+    dbh = DBHelper(db_lifecycle)
+
+    with (
+        patch("webhook.merge_request.database", db_lifecycle),
+        patch("webhook.merge_request.dbh", dbh),
+        patch("webhook.messaging.database", db_lifecycle),
+        patch("db.database", db_lifecycle),
+        patch("webhook.merge_request.render", return_value={"type": "AdaptiveCard"}),
+        patch("webhook.merge_request.periodic_cleanup"),
+    ):
+        skip_token, keep_token = str(uuid.uuid4()), str(uuid.uuid4())
+
+        hooks = [(skip_token, True), (keep_token, False)]
+
+        async def deliver(payload: dict[str, Any]) -> None:
+            for token, skip in hooks if skip_first else hooks[::-1]:
+                await merge_request(
+                    mr=MergeRequestPayload(**payload),
+                    conversation_tokens=[token],
+                    participant_ids_filter=[],
+                    new_commits_revoke_approvals=False,
+                    skip_drafts=skip,
+                )
+
+        await deliver(mr_payload)
+        posted = {
+            str(r["conversation_token"]): r["message_id"]
+            for r in await db_connection.fetch(
+                "SELECT conversation_token, message_id FROM gitlab_mr_api.merge_request_message_ref"
+            )
+        }
+        await deliver(_draft_toggle_payload(mr_payload, True, "2025-01-01T02:00:00Z"))
+
+    after = {
+        str(r["conversation_token"]): r["message_id"]
+        for r in await db_connection.fetch(
+            "SELECT conversation_token, message_id FROM gitlab_mr_api.merge_request_message_ref"
+        )
+    }
+    assert after == {skip_token: None, keep_token: posted[keep_token]}
+    deleted = await db_connection.fetch("SELECT message_id FROM gitlab_mr_api.msg_to_delete")
+    assert [r["message_id"] for r in deleted] == [str(posted[skip_token])]
+    assert [r["method"] for r in mock_activity_api["requests"]] == ["POST", "POST", *redraft_methods]
+
+    await db_lifecycle.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_e2e_skip_drafts_drops_card_posted_before_the_option(
+    db_connection, clean_database, mr_payload, mock_activity_api, test_database_url
+):
+    """A draft card posted before the hook got skip_drafts goes away on the MR's next event."""
     from config import DefaultConfig
     from db import DatabaseLifecycleHandler
     from db import DBHelper
@@ -937,30 +1094,28 @@ async def test_e2e_skip_drafts_redraft_patches_posted_card(
     ):
         conv_token = str(uuid.uuid4())
 
-        await merge_request(
-            mr=MergeRequestPayload(**mr_payload),
-            conversation_tokens=[conv_token],
-            participant_ids_filter=[],
-            new_commits_revoke_approvals=False,
-            skip_drafts=True,
-        )
+        async def deliver(payload: dict[str, Any], skip_drafts: bool) -> Any:
+            await merge_request(
+                mr=MergeRequestPayload(**payload),
+                conversation_tokens=[conv_token],
+                participant_ids_filter=[],
+                new_commits_revoke_approvals=False,
+                skip_drafts=skip_drafts,
+            )
+            return await db_connection.fetchval(
+                "SELECT message_id FROM gitlab_mr_api.merge_request_message_ref"
+            )
 
         mr_payload["object_attributes"]["draft"] = True
-        mr_payload["object_attributes"]["action"] = "update"
-        mr_payload["object_attributes"]["updated_at"] = "2025-01-01T12:00:00Z"
-        mr_payload["changes"] = {"draft": {"previous": False, "current": True}}
-        await merge_request(
-            mr=MergeRequestPayload(**mr_payload),
-            conversation_tokens=[conv_token],
-            participant_ids_filter=[],
-            new_commits_revoke_approvals=False,
-            skip_drafts=True,
-        )
+        posted_id = await deliver(mr_payload, skip_drafts=False)
+        assert posted_id is not None
 
-    refs = await db_connection.fetch("SELECT message_id FROM gitlab_mr_api.merge_request_message_ref")
-    assert len(refs) == 1
-    assert refs[0]["message_id"] is not None
-    assert await db_connection.fetch("SELECT * FROM gitlab_mr_api.msg_to_delete") == []
-    assert [r["method"] for r in mock_activity_api["requests"]] == ["POST", "PATCH"]
+        title_edit = _draft_toggle_payload(mr_payload, True, "2025-01-01T02:00:00Z")
+        title_edit["changes"] = {"title": {"previous": "a", "current": "b"}}
+        assert await deliver(title_edit, skip_drafts=True) is None
+
+    deleted = await db_connection.fetch("SELECT message_id FROM gitlab_mr_api.msg_to_delete")
+    assert [r["message_id"] for r in deleted] == [str(posted_id)]
+    assert [r["method"] for r in mock_activity_api["requests"]] == ["POST"]
 
     await db_lifecycle.disconnect()

@@ -22,6 +22,7 @@ from db import make_mr_summary
 from gitlab_api import fetch_and_persist_discussion_stats
 from gitlab_model import MergeRequestPayload
 from webhook.messaging import create_or_update_message
+from webhook.messaging import drop_messages
 from webhook.messaging import get_all_message_refs
 from webhook.messaging import get_or_create_message_refs
 from webhook.messaging import update_all_messages_transactional
@@ -309,6 +310,16 @@ async def _merge_request_locked(
             mri.merge_request_ref_id,
             conversation_tokens,
         )
+
+        # skip_drafts conversations never show a draft: any event on a draft MR removes their card,
+        # other conversations keep their collapsed card. The ready event reposts it. After the refs
+        # exist, so a first draft event stamps them too. Rescheduled here: the end-of-handler
+        # reschedule does not cover the drop and is skipped when a PATCH below fails.
+        if skip_drafts and is_draft:
+            if await drop_messages(
+                mri.merge_request_ref_id, conversation_tokens, datasource_fingerprint, payload_updated_at
+            ):
+                periodic_cleanup.reschedule()
 
         all_message_refs = await get_all_message_refs(mri.merge_request_ref_id)
 
