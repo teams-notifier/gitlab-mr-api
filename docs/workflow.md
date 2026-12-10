@@ -31,7 +31,7 @@ When a merge request event occurs in GitLab:
 - **UPDATE existing message** OR **CREATE new message** if missing
 - Processes each `conversation_token` independently
 - Applies `participant_ids_filter` criteria
-- With `skip_drafts=true` (query) or `X-Skip-Drafts: true` (header), a draft MR is never posted, even on `open`/`reopen`: its card is created on draft → ready
+- With `skip_drafts=true` (query) or `X-Skip-Drafts: true` (header), a draft MR is never posted, even on `open`/`reopen`: its card is created on draft → ready, and deleted at once (`drop_messages()`) in that hook's conversations on any non-closing event of the MR while it is a draft (back to draft, or a card posted before the option was set); other conversations keep the collapsed card
 - Message shows full MR details (expanded template)
 
 **Code Path**: `_merge_request_locked()` in `webhook/merge_request.py` (non-closing branch)
@@ -52,7 +52,9 @@ When a merge request event occurs in GitLab:
 - **UPDATE all existing messages** with collapsed template
 - Icon changes to indicate draft status
 - Messages remain visible but less prominent
-- No deletion occurs
+- No deletion occurs, except in the conversations of a hook with `skip_drafts`: `drop_messages()` queues
+  their message for deletion at once and keeps the ref without `message_id`, stamped with the event's
+  `updated_at` so a late older ready event cannot repost it
 
 **Code Path**: `_merge_request_locked()` in `webhook/merge_request.py` (non-closing branch)
 - Falls through to `create_or_update_message()` with `update_only=True`
@@ -359,6 +361,7 @@ Result: All messages (including orphaned Channel B) updated/deleted exactly once
 | `reopen`               | All refs         | **ALL**                | ✅ YES (skip if match)     | ✅ YES (on update/create)   | Per-ref (allows multi-webhook)  |
 | `update` (normal)      | All refs         | **ALL**                | ✅ YES (skip if match)     | ✅ YES (on update/create)   | Per-ref (allows multi-webhook)  |
 | `update` (draft→ready) | **Global batch** | **ALL**                | ❌ NO (once per event)     | ❌ NO (refs deleted)        | CAS `draft_to_ready_at` marker  |
+| any non-closing event while draft, `skip_drafts` | Hook's refs | **Hook's refs** | ❌ NO (always process) | ✅ YES (ref kept, `message_id` NULL) | Row lock (`FOR UPDATE`) |
 | `approved`             | All refs         | **ALL**                | ✅ YES (skip if match)     | ✅ YES (on update/create)   | Per-ref (allows multi-webhook)  |
 | `unapproved`           | All refs         | **ALL**                | ✅ YES (skip if match)     | ✅ YES (on update/create)   | Per-ref (allows multi-webhook)  |
 | `merge`                | **Global batch** | **ALL**                | ❌ NO (always process)     | ❌ NO (refs deleted)        | Row lock (refs deleted after)   |
@@ -367,7 +370,8 @@ Result: All messages (including orphaned Channel B) updated/deleted exactly once
 | `pipeline`             | All refs         | **ALL**                | ✅ YES (skip if match)     | ✅ YES (on update)          | Per-ref (allows multi-webhook)  |
 
 **Key Principles**:
-- ALL operations process ALL message refs (including orphaned ones)
+- ALL operations process ALL message refs (including orphaned ones), except the `skip_drafts` drop, which
+  touches only the delivering hook's refs
 - Per-ref fingerprints enable efficient multi-webhook processing (skip redundant updates)
 - Global batch operations run exactly once per event: row locks for close/merge, the `draft_to_ready_at`
   monotonic compare-and-set for draft→ready
@@ -428,6 +432,7 @@ All database modifications occur within transactions to ensure:
 | Message ref management | `webhook/messaging.py`     | `get_or_create_message_refs()`                     |
 | Create/update messages | `webhook/messaging.py`     | `create_or_update_message()`                       |
 | Batch message updates  | `webhook/messaging.py`     | `update_all_messages_transactional()`              |
+| skip_drafts card drop  | `webhook/messaging.py`     | `drop_messages()`                                  |
 | Card rendering         | `cards/render.py`          | `render()`                                         |
 | Database helpers       | `db.py`                    | `DBHelper` class                                   |
 

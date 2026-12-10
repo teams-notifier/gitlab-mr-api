@@ -55,6 +55,51 @@ async def release_stale_message_id(merge_request_message_ref_id: int, message_id
     )
 
 
+async def drop_messages(
+    merge_request_ref_id: int,
+    conversation_tokens: list[str],
+    payload_fingerprint: str,
+    payload_updated_at: datetime.datetime,
+) -> int:
+    """Queue these conversations' messages for deletion now; return how many were queued.
+
+    The refs stay, without message_id but stamped with every draft event, posted or not: a late
+    older event then stays out of order instead of posting again.
+    """
+    connection: asyncpg.Connection
+    async with await database.acquire() as connection:
+        async with connection.transaction():
+            rows = await connection.fetch(
+                """SELECT merge_request_message_ref_id, message_id
+                    FROM merge_request_message_ref
+                    WHERE merge_request_ref_id = $1
+                        AND conversation_token = ANY($2::uuid[])
+                        AND (last_processed_updated_at IS NULL OR last_processed_updated_at <= $3)
+                    FOR UPDATE""",
+                merge_request_ref_id,
+                conversation_tokens,
+                payload_updated_at,
+            )
+            dropped = [str(row["message_id"]) for row in rows if row["message_id"] is not None]
+            for message_id in dropped:
+                await connection.execute(
+                    "INSERT INTO msg_to_delete (message_id, expire_at) VALUES ($1, now())",
+                    message_id,
+                )
+            if rows:
+                await connection.execute(
+                    """UPDATE merge_request_message_ref
+                        SET message_id = NULL, last_processed_fingerprint = $1, last_processed_updated_at = $2
+                        WHERE merge_request_message_ref_id = ANY($3::bigint[])""",
+                    payload_fingerprint,
+                    payload_updated_at,
+                    [row["merge_request_message_ref_id"] for row in rows],
+                )
+    if dropped:
+        logger.info("dropped messages", mr_ref_id=merge_request_ref_id, message_ids=dropped)
+    return len(dropped)
+
+
 async def get_or_create_message_refs(
     merge_request_ref_id: int,
     conv_tokens: list[str],

@@ -118,6 +118,11 @@ Participant-based message filtering:
 - Ready MR is posted on open and update
 - Endpoint forwards query or header (either enables it); invalid header returns 422
 
+Related e2e tests in `test_e2e_webhook_flow.py` (`test_e2e_skip_drafts_*`):
+- A draft MR is posted only once ready
+- Any event while draft deletes the card in that hook's conversations only, whichever hook delivers first, including a card posted before the option was set
+- A late older ready event does not repost it; the next ready event does
+
 #### test_database_helpers.py (14 tests)
 Database helper function tests:
 - GitLab instance ID creation/retrieval
