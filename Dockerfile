@@ -26,6 +26,11 @@ LABEL org.opencontainers.image.created=${BUILD_DATE}
 LABEL org.opencontainers.image.version=${VERSION}
 LABEL org.opencontainers.image.revision=${COMMIT_SHA}
 
+# Security: the python base image lags behind bookworm-security (e.g. zlib1g).
+RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/*
+
 RUN useradd -ms /bin/bash -d /app app
 
 WORKDIR /app
