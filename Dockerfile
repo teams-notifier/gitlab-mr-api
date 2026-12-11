@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm AS builder
+FROM python:3.12-slim-trixie AS builder
 
 WORKDIR /app
 
@@ -13,7 +13,7 @@ RUN uv venv /app/.venv && \
     uv pip install -r requirements.txt && \
     uv run opentelemetry-bootstrap -a requirements | uv pip install --requirement -
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 
 ARG VERSION
 ARG SEMVER_CORE
@@ -26,7 +26,7 @@ LABEL org.opencontainers.image.created=${BUILD_DATE}
 LABEL org.opencontainers.image.version=${VERSION}
 LABEL org.opencontainers.image.revision=${COMMIT_SHA}
 
-# Security: the python base image lags behind bookworm-security (e.g. zlib1g).
+# Security: the python base image lags behind Debian security updates (e.g. passwd).
 RUN apt-get update && \
     apt-get upgrade -y --no-install-recommends && \
     rm -rf /var/lib/apt/lists/*
